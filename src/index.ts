@@ -3,101 +3,123 @@ import { getFinalURL } from './requestBuilder'
 import { countConversion, countPageview } from './utils'
 
 const SESSION_DURATION_IN_MIN = 30
-const AUDIENCE_RETRY_INTERVAL = 24 * 60 * 60 * 1000
+// gtag.js sends ga-audiences again once 60 seconds have passed since the last one
+const AUDIENCES_INTERVAL = 60 * 1000
+
+const DOUBLECLICK_URL = 'https://stats.g.doubleclick.net/g/collect?'
+const AUDIENCES_URL = 'https://www.google.com/ads/ga-audiences?'
 
 const GRANTED_CONSENT_STATES = new Set(['n', 'r', 't', 'v'])
 
-const hasGrantedAdsConsent = (requestBody: Record<string, unknown>) => {
-  const gcd = requestBody['gcd']
-  if (Object.prototype.hasOwnProperty.call(requestBody, 'gcd')) {
-    if (typeof gcd !== 'string') return false
+type SignalsConsent = { granted: boolean; adPersonalization: boolean }
 
-    const consentStates = gcd.match(/^11([a-z])1([a-z])1([a-z])1([a-z])5$/)
-    if (!consentStates) return false
-
-    return [0, 2, 3].every(index =>
-      GRANTED_CONSENT_STATES.has(consentStates[index + 1])
-    )
-  }
-
-  const gcs = requestBody['gcs']
-  if (Object.prototype.hasOwnProperty.call(requestBody, 'gcs')) {
-    if (typeof gcs !== 'string') return false
-
-    return /^G1[01-]{2}$/.test(gcs) && gcs[2] === '1'
-  }
-
-  return true
+export type SignalsPlan = {
+  params: Record<string, string>
+  sendDoubleClick: boolean
+  sendAudiences: boolean
 }
 
-export const sendGaAudiences = (
+// Like gtag.js, Signals needs ad_storage and ad_user_data. A denied
+// ad_personalization is sent as npa=1 instead of blocking the pixels.
+const getSignalsConsent = (
+  requestBody: Record<string, unknown>
+): SignalsConsent => {
+  const denied = { granted: false, adPersonalization: false }
+
+  if (Object.prototype.hasOwnProperty.call(requestBody, 'gcd')) {
+    const gcd = requestBody['gcd']
+    if (typeof gcd !== 'string') return denied
+
+    const consentStates = gcd.match(/^11([a-z])1([a-z])1([a-z])1([a-z])5$/)
+    if (!consentStates) return denied
+
+    const [adStorage, , adUserData, adPersonalization] = consentStates
+      .slice(1)
+      .map(state => GRANTED_CONSENT_STATES.has(state))
+    return { granted: adStorage && adUserData, adPersonalization }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(requestBody, 'gcs')) {
+    const gcs = requestBody['gcs']
+    if (typeof gcs !== 'string' || !/^G1[01-]{2}$/.test(gcs)) return denied
+
+    const adStorage = gcs[2] === '1'
+    return { granted: adStorage, adPersonalization: adStorage }
+  }
+
+  return { granted: true, adPersonalization: true }
+}
+
+export const getSignalsPlan = (
   event: MCEvent,
   settings: ComponentSettings,
   requestBody: Record<string, unknown>
-) => {
+): SignalsPlan | undefined => {
   const { client } = event
+  const consent = getSignalsConsent(requestBody)
+  if (!consent.granted) return
 
-  if (!hasGrantedAdsConsent(requestBody)) return
-
-  const baseDoubleClick = 'https://stats.g.doubleclick.net/g/collect?'
   const cid = requestBody['cid']
   if (!cid || typeof cid != 'string') {
     throw new Error('cid in requestBody should be a string')
   }
-  const doubleClick: Record<string, string> = {
-    t: 'dc',
+
+  const gcd = typeof requestBody['gcd'] === 'string' ? requestBody['gcd'] : ''
+  const params: Record<string, string> = {
     aip: '1',
-    _r: '3',
-    v: '1',
-    _v: 'j86',
     tid: settings.tid,
     cid,
-    _u: 'KGDAAEADQAAAAC~',
-    z: (+Math.floor(2147483647 * Math.random())).toString(),
-    ...(typeof requestBody['gcs'] === 'string' && {
-      gcs: requestBody['gcs'],
-    }),
-    ...(typeof requestBody['gcd'] === 'string' && {
-      gcd: requestBody['gcd'],
-    }),
+    ...(typeof requestBody['uid'] === 'string' && { uid: requestBody['uid'] }),
+    ...(typeof requestBody['gcs'] === 'string' && { gcs: requestBody['gcs'] }),
+    ...(gcd && { gcd }),
+    npa: consent.adPersonalization ? '0' : '1',
+    frm: '0',
   }
-  const doubleClickParams = new URLSearchParams(doubleClick).toString()
-  const finalDoubleClickURL = baseDoubleClick + doubleClickParams
 
-  if (
-    (settings['ga-audiences'] || event.payload['ga-audiences']) &&
-    (!client.get('_z_ga_audiences') ||
-      client.get('_z_ga_audiences') !== requestBody['cid'])
-  ) {
-    // Build the GAv4 Audiences request
-    const audiences = {
-      ...doubleClick,
+  const lastAudiencesAt = parseInt(client.get('gaAudiencesSentAt') || '0') || 0
+  const consentChanged = !!gcd && client.get('gaAudiencesGcd') !== gcd
+
+  return {
+    params,
+    sendDoubleClick: requestBody['_ss'] === 1,
+    sendAudiences:
+      Date.now() - lastAudiencesAt >= AUDIENCES_INTERVAL || consentChanged,
+  }
+}
+
+// The pixels must be sent from the browser with Google cookies, like gtag.js
+// does. `no-cors`: Google returns no CORS headers for credentialed requests.
+export const sendSignalsPixels = (event: MCEvent, plan: SignalsPlan) => {
+  const { client } = event
+
+  if (plan.sendDoubleClick) {
+    const params = new URLSearchParams({ v: '2', ...plan.params })
+    client.fetch(DOUBLECLICK_URL + params, {
+      method: 'POST',
+      credentials: 'include',
+      mode: 'no-cors',
+      keepalive: true,
+    })
+  }
+
+  if (plan.sendAudiences) {
+    const params = new URLSearchParams({
+      v: '1',
       t: 'sr',
       _r: '4',
       slf_rd: '1',
-    }
-    const audienceParams = new URLSearchParams(audiences).toString()
-    const baseAudienceURL = 'https://www.google.com/ads/ga-audiences?'
-    const finalAudienceURL = baseAudienceURL + audienceParams
-    let clientJSAudience = ''
-    // Call GAv4-Audiences on Google.com
-    // `no-cors`: Google does not return CORS headers, so a credentialed `cors`
-    // request would reach Google but then surface a console error on the page.
-    client.fetch(finalAudienceURL, { credentials: 'include', mode: 'no-cors' })
-    client.set('_z_ga_audiences', cid, { expiry: AUDIENCE_RETRY_INTERVAL })
-    // Trigger the DoubleClick with XHR because we need the response text - it holds the local Google domain
-    clientJSAudience += `x=new XMLHttpRequest,x.withCredentials=!0,x.open("POST","${finalDoubleClickURL}",!0),x.onreadystatechange=function(){`
-    clientJSAudience += `if (4 == x.readyState) {`
-    clientJSAudience += `const domain = x.responseText.trim();`
-    clientJSAudience += `if (domain.startsWith("1g") && domain.length > 2) {`
-    // Trigger the request to the local Google domain too
-    clientJSAudience += `fetch("${finalAudienceURL}".replace("www.google.com", "www.google."+domain.slice(2)),{credentials:"include",mode:"no-cors"});`
-    clientJSAudience += `}}`
-    clientJSAudience += `},x.send();`
-    client.execute(clientJSAudience)
-  } else {
-    // If no GAv4-Audiences, just trigger DoubleClick normally
-    client.fetch(finalDoubleClickURL)
+      ...plan.params,
+      z: Math.floor(2147483647 * Math.random()).toString(),
+    })
+    client.fetch(AUDIENCES_URL + params, {
+      credentials: 'include',
+      mode: 'no-cors',
+    })
+    client.set('gaAudiencesSentAt', Date.now().toString(), {
+      scope: 'session',
+    })
+    plan.params.gcd &&
+      client.set('gaAudiencesGcd', plan.params.gcd, { scope: 'session' })
   }
 }
 
@@ -110,13 +132,25 @@ export default async function (manager: Manager, settings: ComponentSettings) {
     const { client } = event
     const { finalURL, requestBody } = getFinalURL(eventType, event, settings)
 
-    manager.fetch(finalURL, {
+    const signals =
+      settings['ga-audiences'] || event.payload['ga-audiences']
+        ? getSignalsPlan(event, settings, requestBody)
+        : undefined
+
+    // gtag.js marks the hit that goes with a ga-audiences pixel with _gaz=1
+    const signalsParams = signals
+      ? '&' +
+        new URLSearchParams({
+          ...(signals.sendAudiences && { _gaz: '1' }),
+          npa: signals.params.npa,
+        })
+      : ''
+
+    manager.fetch(finalURL + signalsParams, {
       headers: { 'User-Agent': client.userAgent },
     })
 
-    if (settings['ga-audiences'] || event.payload['ga-audiences']) {
-      sendGaAudiences(event, settings, requestBody)
-    }
+    signals && sendSignalsPixels(event, signals)
 
     client.set('let', Date.now().toString()) // reset the last event time
   }
